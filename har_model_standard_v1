@@ -1,0 +1,363 @@
+"""
+Standard HAR-RV (Heterogeneous AutoRegressive) volatility model, per Corsi
+(2009), fit to daily Russell 2000 OHLC data.
+
+Daily realized variance is proxied with the Garman-Klass (1980) range
+estimator (since only daily OHLC, not intraday ticks, is available), then
+regressed on its own lagged daily/weekly/monthly averages via OLS with
+Newey-West (1994) HAC standard errors.
+
+The dataset is split chronologically: first 70 % of trading days for
+training, next 10 % for validation, remaining 20 % held out as the test set.
+Coefficients are estimated on the training set only; out-of-sample
+predictions on validation and test apply those fixed coefficients to the
+lagged RV values of each period — no re-fitting at any stage.
+
+Edit DATA_PATH below to point at your file, then just run this script.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Tuple
+
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+import matplotlib.pyplot as plt
+
+
+DATA_PATH = "/Users/sanjaygopalakrishnan/Downloads/Book2.xlsx"
+
+TRAIN_FRAC = 0.70   # first 70 % of rows  → training
+VAL_FRAC   = 0.10   # next 10 %           → validation
+# remaining 20 %                          → test (held out until final evaluation)
+
+
+# ---------------------------------------------------------------------------
+# Data loading
+# ---------------------------------------------------------------------------
+
+def load_russell2000(filepath: str) -> pd.DataFrame:
+    """Load a Refinitiv/Eikon/Investing.com-style daily OHLC export.
+
+    These exports commonly prepend a metadata/statistics block before the
+    actual data table, so the header row is located by scanning for the
+    literal "Exchange Date" label rather than assuming row 0 - this also
+    transparently handles an already-clean file, where that label simply is row 0.
+
+    Expected columns once located: Exchange Date, Close, Net, %Chg, Open,
+    Low, High. Net/%Chg are vendor-precomputed change figures and are
+    dropped - returns are computed from Close directly elsewhere for full control.
+
+    Returns a DataFrame indexed by date (ascending), columns Open/High/Low/Close.
+    """
+    path = Path(filepath)
+    if path.suffix.lower() in (".xlsx", ".xls"):
+        raw = pd.read_excel(path, header=None)
+    else:
+        raw = pd.read_csv(path, header=None)
+
+    header_row = 0
+    for i in range(min(50, len(raw))):
+        if str(raw.iloc[i, 0]).strip() == "Exchange Date":
+            header_row = i
+            break
+
+    df = raw.iloc[header_row + 1:].copy()
+    df.columns = [str(c).strip() for c in raw.iloc[header_row]]
+    df = df[["Exchange Date", "Open", "High", "Low", "Close"]]
+
+    df["Exchange Date"] = pd.to_datetime(df["Exchange Date"])
+    # Vendor exports are commonly newest-first; everything downstream assumes
+    # ascending trading-day order, so this sort is not optional.
+    df = df.set_index("Exchange Date").sort_index()
+
+    n_dupes = int(df.index.duplicated(keep="last").sum())
+    if n_dupes:
+        print(f"WARNING: {n_dupes} duplicate date row(s) found, keeping the last occurrence of each")
+        df = df[~df.index.duplicated(keep="last")]
+
+    price_cols = ["Open", "High", "Low", "Close"]
+    for col in price_cols:
+        # Coerce uniformly whether the column arrived numeric or as a string
+        # with thousands-separator commas (e.g. "1,234.56").
+        df[col] = pd.to_numeric(df[col].astype(str).str.replace(",", "", regex=False),
+                                 errors="coerce")
+
+    n_before = len(df)
+    df = df.dropna(subset=price_cols)
+    if n_before - len(df):
+        print(f"WARNING: dropped {n_before - len(df)} row(s) with unparseable OHLC values")
+
+    bad_hl = df["High"] < df["Low"]
+    if bad_hl.any():
+        print(f"WARNING: dropping {int(bad_hl.sum())} row(s) where High < Low (vendor data error)")
+        df = df[~bad_hl]
+
+    assert df.index.is_monotonic_increasing
+
+    df = df[price_cols]
+    print(f"Loaded {len(df)} rows from {path.name}, "
+          f"date range {df.index.min().date()} to {df.index.max().date()}")
+    return df
+
+
+# ---------------------------------------------------------------------------
+# Realized-variance proxy
+# ---------------------------------------------------------------------------
+
+def garman_klass_rv(df: pd.DataFrame) -> pd.Series:
+    """Garman-Klass (1980) daily realized-variance estimator.
+
+    Uses the full daily range (open/high/low/close), not just the
+    close-to-close return - a more statistically efficient estimator of
+    latent daily variance given only daily OHLC. Log-ratios are scaled by
+    100 first (consistent with treating returns in percent terms), so the
+    result is in percent^2 units.
+    """
+    log_hl = np.log(df["High"] / df["Low"]) * 100
+    log_co = np.log(df["Close"] / df["Open"]) * 100
+    rv = 0.5 * log_hl ** 2 - (2 * np.log(2) - 1) * log_co ** 2
+    rv = rv.rename("RV")
+
+    n_negative = int((rv < 0).sum())
+    if n_negative:
+        print(f"NOTE: {n_negative} day(s) have a (rare) slightly negative Garman-Klass value; "
+              "left untouched for fitting, only clipped at plot time")
+    return rv
+
+
+# ---------------------------------------------------------------------------
+# HAR feature construction
+# ---------------------------------------------------------------------------
+
+def build_har_features(rv: pd.Series) -> pd.DataFrame:
+    """Standard Corsi (2009) regressors: lagged daily/weekly/monthly averages
+    of RV, built on trading-day positions (weekends/holidays are simply
+    absent rows, so no calendar-aware handling is needed).
+    """
+    rv_d = rv.shift(1)
+    rv_w = rv.shift(1).rolling(5).mean()
+    rv_m = rv.shift(1).rolling(22).mean()
+
+    return pd.concat({"RV": rv, "RV_d": rv_d, "RV_w": rv_w, "RV_m": rv_m}, axis=1).dropna()
+
+
+def _check_no_lookahead(rv: pd.Series, df_har: pd.DataFrame, n_checks: int = 5) -> None:
+    """Off-by-one in the shift/rolling above would silently leak same-day
+    information into the regressors and inflate R^2 with look-ahead bias -
+    this re-derives RV_d/RV_w/RV_m from scratch for a few random rows and
+    asserts they match, every run.
+    """
+    rng = np.random.default_rng(0)
+    sample = rng.choice(len(df_har), size=min(n_checks, len(df_har)), replace=False)
+    for i in sample:
+        pos = rv.index.get_loc(df_har.index[i])
+        assert np.isclose(df_har["RV_d"].iloc[i], rv.iloc[pos - 1])
+        assert np.isclose(df_har["RV_w"].iloc[i], rv.iloc[pos - 5:pos].mean())
+        assert np.isclose(df_har["RV_m"].iloc[i], rv.iloc[pos - 22:pos].mean())
+
+
+# ---------------------------------------------------------------------------
+# Train / validation / test split
+# ---------------------------------------------------------------------------
+
+def split_har_data(df_har: pd.DataFrame) -> Dict[str, pd.DataFrame]:
+    """Chronological split: training (70 %), validation (10 %), test (20 %).
+
+    Proportions are applied to row count so the boundaries are exact
+    regardless of calendar irregularities. All three splits share the same
+    coefficients estimated on training — there is no re-fitting at any stage.
+    """
+    n       = len(df_har)
+    n_train = int(np.floor(n * TRAIN_FRAC))
+    n_val   = int(np.floor(n * VAL_FRAC))
+    return {
+        "train": df_har.iloc[:n_train],
+        "val":   df_har.iloc[n_train : n_train + n_val],
+        "test":  df_har.iloc[n_train + n_val :],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Model fit
+# ---------------------------------------------------------------------------
+
+@dataclass
+class HARFit:
+    name: str
+    index: pd.Index
+    rv_actual: np.ndarray
+    rv_fitted: np.ndarray
+    resid: np.ndarray
+    split_labels: np.ndarray   # "train" / "val" / "test" per row
+    params: dict               # {"const"/"RV_d"/"RV_w"/"RV_m": {"mean","sd","lower","upper","pvalue"}}
+    diagnostics: dict = field(default_factory=dict)
+
+
+def _r2(y: np.ndarray, yhat: np.ndarray) -> float:
+    ss_res = np.sum((y - yhat) ** 2)
+    ss_tot = np.sum((y - y.mean()) ** 2)
+    return float(1.0 - ss_res / ss_tot)
+
+
+def _rmse(y: np.ndarray, yhat: np.ndarray) -> float:
+    return float(np.sqrt(np.mean((y - yhat) ** 2)))
+
+
+def _mae(y: np.ndarray, yhat: np.ndarray) -> float:
+    return float(np.mean(np.abs(y - yhat)))
+
+
+def fit_har_ols(splits: Dict[str, pd.DataFrame]) -> Tuple[HARFit, Any]:
+    """Fit OLS on the training split only; apply fixed coefficients to all splits.
+
+    HAC standard errors use the Newey-West (1994) plug-in bandwidth rule,
+    computed from the training-sample size (not the full dataset).
+    """
+    df_train = splits["train"]
+    y_train  = df_train["RV"]
+    X_train  = sm.add_constant(df_train[["RV_d", "RV_w", "RV_m"]])
+
+    maxlags = int(np.floor(4 * (len(df_train) / 100) ** (2 / 9)))
+    results  = sm.OLS(y_train, X_train).fit(cov_type="HAC", cov_kwds={"maxlags": maxlags})
+    conf_int = results.conf_int(alpha=0.05)
+
+    params = {
+        name: {
+            "mean":   float(results.params[name]),
+            "sd":     float(results.bse[name]),
+            "lower":  float(conf_int.loc[name, 0]),
+            "upper":  float(conf_int.loc[name, 1]),
+            "pvalue": float(results.pvalues[name]),
+        }
+        for name in X_train.columns
+    }
+
+    # Apply fixed training coefficients to each split; concatenate for full-history arrays
+    all_y, all_yhat, all_labels = [], [], []
+    split_metrics: Dict[str, dict] = {}
+    for label, df in splits.items():
+        X    = sm.add_constant(df[["RV_d", "RV_w", "RV_m"]], has_constant="add")
+        y    = df["RV"].values
+        yhat = results.predict(X).values
+        all_y.append(y)
+        all_yhat.append(yhat)
+        all_labels.extend([label] * len(y))
+        split_metrics[label] = {
+            "r2":   _r2(y, yhat),
+            "rmse": _rmse(y, yhat),
+            "mae":  _mae(y, yhat),
+            "n":    len(y),
+        }
+
+    rv_actual = np.concatenate(all_y)
+    rv_fitted = np.concatenate(all_yhat)
+    index     = pd.concat(list(splits.values())).index
+
+    diagnostics = {
+        "r_squared":     results.rsquared,
+        "adj_r_squared": results.rsquared_adj,
+        "n_train":       int(results.nobs),
+        "hac_maxlags":   maxlags,
+        "f_statistic":   results.fvalue,
+        "f_pvalue":      results.f_pvalue,
+        "durbin_watson": sm.stats.stattools.durbin_watson(results.resid),
+        "split_metrics": split_metrics,
+    }
+
+    fit = HARFit(
+        name="Standard HAR-RV (Corsi 2009), OLS + Newey-West HAC",
+        index=index,
+        rv_actual=rv_actual,
+        rv_fitted=rv_fitted,
+        resid=rv_actual - rv_fitted,
+        split_labels=np.array(all_labels),
+        params=params,
+        diagnostics=diagnostics,
+    )
+    return fit, results
+
+
+# ---------------------------------------------------------------------------
+# Reporting / plotting
+# ---------------------------------------------------------------------------
+
+_SPLIT_COLORS = {"train": "C0", "val": "C2", "test": "C1"}
+_SPLIT_NAMES  = {"train": "train", "val": "validation", "test": "test (held out)"}
+
+
+def plot_har_fit(fit: HARFit) -> None:
+    """Two panels: full history with fitted line colored by split, test period zoomed.
+
+    Plots sqrt(RV) (daily % volatility), not raw RV - raw RV is visually
+    dominated by crisis spikes (2008, 2020), which would make the everyday
+    fit unreadable. clip() guards the rare negative Garman-Klass value.
+    """
+    vol_actual = np.sqrt(np.clip(fit.rv_actual, 0, None))
+    vol_fitted = np.sqrt(np.clip(fit.rv_fitted, 0, None))
+
+    fig, (ax_full, ax_test) = plt.subplots(2, 1, figsize=(13, 8))
+
+    # Full history: actual in grey, fitted colored by split
+    ax_full.plot(fit.index, vol_actual, color="grey", lw=0.5, alpha=0.7,
+                 label="actual (GK volatility)")
+    for split, color in _SPLIT_COLORS.items():
+        mask = fit.split_labels == split
+        ax_full.plot(fit.index[mask], vol_fitted[mask], color=color, lw=0.9,
+                     label=f"HAR fitted — {_SPLIT_NAMES[split]}")
+    ax_full.set(title=f"{fit.name}: full sample", ylabel="volatility (%, √RV)")
+    ax_full.legend(fontsize=8)
+
+    # Test period zoom
+    mask_test = fit.split_labels == "test"
+    ax_test.plot(fit.index[mask_test], vol_actual[mask_test],
+                 color="grey", lw=1.0, alpha=0.8, label="actual")
+    ax_test.plot(fit.index[mask_test], vol_fitted[mask_test],
+                 color=_SPLIT_COLORS["test"], lw=1.0, label="HAR predicted (test)")
+    ax_test.set(title="Test period — held out", ylabel="volatility (%, √RV)", xlabel="date")
+    ax_test.legend()
+
+    fig.tight_layout()
+    plt.show()
+
+
+if __name__ == "__main__":
+    df = load_russell2000(DATA_PATH)
+    rv = garman_klass_rv(df)
+
+    print("\nRealized variance summary (percent^2 units):")
+    print(rv.describe())
+    print("\nTop 10 highest realized-variance days (sanity-check against known crises):")
+    print(rv.nlargest(10))
+
+    df_har = build_har_features(rv)
+    print(f"\n{len(df_har)} rows after warm-up drop (dropped {len(rv) - len(df_har)})")
+    _check_no_lookahead(rv, df_har)
+
+    splits = split_har_data(df_har)
+    print("\nChronological splits (70 / 10 / 20 %):")
+    for label, df_s in splits.items():
+        pct = 100 * len(df_s) / len(df_har)
+        print(f"  {label:6s}: {len(df_s):5d} rows  "
+              f"{df_s.index.min().date()} → {df_s.index.max().date()}  ({pct:.0f}%)")
+
+    fit, results = fit_har_ols(splits)
+
+    print()
+    print(results.summary())
+    print(f"\nNewey-West HAC maxlags (training sample): {fit.diagnostics['hac_maxlags']}")
+    beta_sum = (fit.params["RV_d"]["mean"] + fit.params["RV_w"]["mean"]
+                + fit.params["RV_m"]["mean"])
+    print(f"beta_D + beta_W + beta_M = {beta_sum:.4f}  "
+          "(persistence check; expect < 1, typically 0.85-0.97)")
+
+    print("\n--- Split performance (all metrics in percent^2 units) ---")
+    print(f"{'Split':10s}  {'N':>6s}  {'R²':>7s}  {'RMSE':>8s}  {'MAE':>8s}")
+    for label, m in fit.diagnostics["split_metrics"].items():
+        tag = "" if label == "train" else "  ← OOS"
+        print(f"{label:10s}  {m['n']:6d}  {m['r2']:7.4f}  {m['rmse']:8.4f}  {m['mae']:8.4f}{tag}")
+
+    plot_har_fit(fit)
