@@ -1,0 +1,44 @@
+Below are some terminal commands that are useful in saving the outputs as CSV files
+
+Related to Linear HAR Models:
+    # → ./har_output/metrics_summary.csv
+    python har_multi.py --save-csv
+
+    # → custom path
+    python har_multi.py --save-csv my_report.csv
+
+    # single-equity 6-model table
+    python har_variants.py --save-csv         
+                    
+    # single-equity static only
+    python har_standard.py --save-csv
+
+    What is produced in the CSV file columns?
+        1. rv_estimator — Garman-Klass or Squared Returns
+        2. {std|log|lev}_{train|val|test}_{r2|rmse|mae|n} — all model/split combos
+        3. roll_{std|log|lev}_test_{r2|rmse|mae|n} — rolling test metrics
+        4. {std|log|lev}_beta_RVd, ..._beta_RVd_sig — coefficient + ***/**/*/`` stars
+        ==Same for beta_RVw, beta_RVm, beta0 (intercept), and lev_beta_lev for LevHAR
+
+
+Related to non-linear HAR Models
+    # run all 42 equities, print report
+    python har_ml.py
+
+    # → ./har_output_ml/ml_metrics_summary.csv
+    python har_ml.py --save-csv
+
+    # → custom path
+    python har_ml.py --save-csv my.csv
+
+    What's produced per equity?
+        1. Static fit + rolling refit (same 630-day window)
+        2. Individual PNG plots (6 subdirs in har_output_ml/)
+        3. 6 composite cross-equity plots
+
+    If specific models are wanted we can use the following commands:
+        python har_ml.py --model ridge        # only Ridge
+        python har_ml.py --model lasso        # only Lasso
+        python har_ml.py --model baseline     # only Baseline
+        python har_ml.py --model loghar       # only Log-HAR
+        python har_ml.py                      # all four (default)
