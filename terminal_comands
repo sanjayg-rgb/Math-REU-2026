@@ -42,3 +42,21 @@ Related to non-linear HAR Models
         python har_ml.py --model baseline     # only Baseline
         python har_ml.py --model loghar       # only Log-HAR
         python har_ml.py                      # all four (default)
+
+
+Related to the Machine Learning Models
+    1. Neural Network Model
+        Model structure and General Outputs
+            (1) fit_nn_har (static) — 3 → 8 ReLU → 1 linear, Adam, 2000 epochs max; prints epoch count + loss per equity
+            (2) rolling_nn_predict (rolling) — 100 epochs max per window (~0.04s/window → ~35 min total for 42 equities)
+            (3) New output subdirs: nn/ and rolling_nn/ under har_output_ml/
+            (4) Two new composite plots: composite_nn_static.png / composite_nn_rolling.png
+            (5) NN section in the terminal report shows n_iter and train_loss instead of coefficients (NN has no interpretable linear params)
+
+
+        ##Not sure what this section means##
+        --model flag added: 
+            (1) python har_ml.py — all 5 models (baseline/ridge/lasso/loghar/nn)
+            (2) python har_ml.py --model nn — NN only (for overnight runs)
+            (3) python har_ml.py --model ridge — any single model
+            (4) python har_ml.py --model nn --save-csv — combined with CSV export
