@@ -60,3 +60,26 @@ Related to the Machine Learning Models
             (2) python har_ml.py --model nn — NN only (for overnight runs)
             (3) python har_ml.py --model ridge — any single model
             (4) python har_ml.py --model nn --save-csv — combined with CSV export
+
+        Terminal Commands for CSV Content
+            # Neural Network (same runtime estimate)
+            python har_nn.py
+            python har_nn.py --save-csv
+
+    2. Random Forests
+        Terminal Commands for CSV Content        
+            # Random Forest (full 42 equities, ~35 min rolling)
+            python har_rf.py
+            python har_rf.py --save-csv
+        
+            # Background run for both Neural Network and Random Forest
+            nohup python har_rf.py > rf.log 2>&1 &
+            nohup python har_nn.py > nn.log 2>&1 &
+
+    3. Gradiant Boosting 
+        Terminal Commands for CSV Content 
+            python har_gb.py
+            python har_gb.py --save-csv
+
+            # Background:
+            nohup python har_gb.py > gb.log 2>&1 &
